@@ -1,0 +1,22 @@
+{
+  "manifestVersion": 2,
+  "publisher": "jonah-chan",
+  "id": "gitee",
+  "name": "Gitee 工作台",
+  "version": "0.1.0",
+  "description": "在 Orca 侧栏浏览当前 Gitee 仓库的 Issue 和 Pull Request，支持公开与私有仓库。",
+  "license": "MIT",
+  "engines": { "orca": ">=1.4.287" },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      { "id": "gitee", "title": "Gitee", "icon": "branch", "entry": "src/panel.tsx", "ui": "components" }
+    ]
+  },
+  "capabilities": [
+    { "kind": "workspace:read" },
+    { "kind": "secrets:own" }
+  ]
+}
