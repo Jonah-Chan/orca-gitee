@@ -1,7 +1,15 @@
 {
   "name": "orca-gitee",
+  "version": "0.2.0",
   "private": true,
-  "scripts": { "typecheck": "tsc --noEmit" },
+  "type": "module",
+  "bin": {
+    "orca-gitee": "./bin/orca-gitee.mjs",
+    "orca-gitee-mcp": "./bin/orca-gitee-mcp.mjs"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
   "devDependencies": {
     "@types/node": "22.20.7",
     "typescript": "5.9.3"

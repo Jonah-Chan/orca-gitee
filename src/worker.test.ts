@@ -119,3 +119,86 @@ test('lists through the shared API using the saved PAT, without returning it', a
     await worker.deactivate()
   }
 })
+
+test('exposes palette commands, status bar updates, agent PATH hook and workspace creation', async () => {
+  const original = globalThis.fetch
+  const path = mkdtempSync(join(tmpdir(), 'gitee-worker-full-'))
+  const binDir = mkdtempSync(join(tmpdir(), 'gitee-bin-'))
+  const prevBin = process.env.ORCA_GITEE_BIN_DIR
+  process.env.ORCA_GITEE_BIN_DIR = binDir
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: path, encoding: 'utf8' })
+  git('init', '--quiet', '-b', 'feat/connector')
+  git('config', 'user.email', 'dev@example.com')
+  git('config', 'user.name', 'Dev')
+  git('remote', 'add', 'origin', 'git@gitee.com:team/app.git')
+  git('commit', '--allow-empty', '-m', 'feat: add connector')
+
+  globalThis.fetch = async (url, options) => {
+    const u = String(url)
+    if (u.endsWith('/user')) return Response.json({ id: 1, login: 'jonah', name: 'Jonah' })
+    if (u.endsWith('/repos/team/app')) return Response.json({ full_name: 'team/app', default_branch: 'master', private: false })
+    if (u.includes('/pulls') && options?.method === 'POST') {
+      return Response.json({ number: 21, title: 'feat: add connector', state: 'open', user: { login: 'jonah' }, head: { ref: 'feat/connector', sha: '111' }, base: { ref: 'master', sha: '222' } })
+    }
+    if (u.includes('/pulls')) {
+      return Response.json([{ number: 21, title: 'feat: add connector', state: 'open', user: { login: 'jonah' }, head: { ref: 'feat/connector', sha: '111' }, base: { ref: 'master', sha: '222' } }])
+    }
+    if (u.includes('/issues/I99')) {
+      return Response.json({ number: 'I99', title: 'Fix bug', body: 'Details', state: 'open', user: { login: 'jonah' } })
+    }
+    return Response.json([])
+  }
+
+  const host = mockHost({
+    secrets: { 'gitee.token': 'pat-xyz' },
+    settings: { defaultAgent: 'claude', defaultMergeMethod: 'squash', injectCliPath: true },
+    results: {
+      'workspace.readContext': context,
+      'workspace.list': { workspaces: [{ id: context.workspaceId, kind: 'worktree', name: 'app', projectId: 'git:gitee.com/team/app', path, branch: 'feat/connector', hostId: 'local' }], truncated: false },
+      'workspace.create': (params: Record<string, unknown>) => ({ workspaceId: `ws:${params.name}`, terminalId: 'term_1' }),
+      'statusBar.update': { ok: true }
+    }
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    const rich = await worker.request('gitee.workspace.context', { includeRemote: true })
+    assert.equal(rich.repository, 'team/app')
+    assert.equal(rich.currentBranch, 'feat/connector')
+    assert.equal(rich.headSubject, 'feat: add connector')
+    assert.equal(rich.currentBranchPr?.prNumber, 21)
+
+    await worker.emit('workspace.changed', { context })
+    assert.ok(host.callsOf('statusBar.update').length >= 1)
+
+    const statusText = await worker.command('gitee.status')
+    assert.match(String(statusText), /team\/app.*PR: #21/)
+    const authText = await worker.command('gitee.auth.status')
+    assert.match(String(authText), /@jonah/)
+
+    const createdPr = await worker.request('gitee.pulls.create', { repository: 'team/app', title: 'feat: add connector', head: 'feat/connector', base: 'master' })
+    assert.equal(createdPr.pull.prNumber, 21)
+    assert.equal(worker.posts.some(p => p.event === 'gitee.changed'), true)
+
+    await worker.command('gitee.pr.create')
+    assert.equal(worker.posts.some(p => p.event === 'gitee.navigate'), true)
+
+    const wsCreated = await worker.request('gitee.workspace.createFromIssue', { repository: 'team/app', number: 'I99', launchAgent: true })
+    assert.match(wsCreated.workspaceId, /gitee-issue-i99/)
+    assert.equal(wsCreated.terminalId, 'term_1')
+
+    const hookDecision = await worker.hooks.fire('agent.launch.before', {
+      agent: 'claude', workspaceId: context.workspaceId, workspaceKind: 'worktree', command: 'claude', env: { PATH: '/usr/bin' }
+    })
+    assert.equal(hookDecision.kind, 'continue')
+    assert.equal(hookDecision.event.env.GITEE_CONNECTOR_BIN_DIR, binDir, `logs=${JSON.stringify(worker.logs)} env=${JSON.stringify(hookDecision.event.env)}`)
+    assert.ok(hookDecision.event.env.GITEE_CONNECTOR_CLI.startsWith(binDir), 'GITEE_CONNECTOR_CLI should point inside binDir')
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    globalThis.fetch = original
+    if (prevBin === undefined) delete process.env.ORCA_GITEE_BIN_DIR
+    else process.env.ORCA_GITEE_BIN_DIR = prevBin
+    await worker.deactivate()
+    rmSync(path, { recursive: true, force: true })
+    rmSync(binDir, { recursive: true, force: true })
+  }
+})

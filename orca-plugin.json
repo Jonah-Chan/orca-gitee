@@ -2,9 +2,9 @@
   "manifestVersion": 2,
   "publisher": "jonah-chan",
   "id": "gitee",
-  "name": "Gitee 工作台",
-  "version": "0.1.0",
-  "description": "在 Orca 侧栏浏览当前 Gitee 仓库的 Issue 和 Pull Request，支持公开与私有仓库。",
+  "name": "Gitee 连接器",
+  "version": "0.2.0",
+  "description": "全功能 Orca Gitee 连接器：提供右侧栏读写工作台、39 个 Agent MCP 工具、orca-gitee CLI、状态栏同步与 Issue/PR 工作区联动。",
   "license": "MIT",
   "engines": { "orca": ">=1.4.287" },
   "execution": "trusted-worker",
@@ -13,10 +13,93 @@
   "contributes": {
     "panels": [
       { "id": "gitee", "title": "Gitee", "icon": "branch", "entry": "src/panel.tsx", "ui": "components" }
+    ],
+    "statusBarItems": [
+      { "id": "gitee-status", "text": "Gitee", "icon": "branch", "tone": "neutral", "tooltip": "Gitee 连接器状态", "command": "gitee.status" }
+    ],
+    "commands": [
+      { "id": "gitee.status", "title": "Gitee: 查看当前仓库与 PR 状态", "when": "workspace" },
+      { "id": "gitee.pr.create", "title": "Gitee: 为当前分支创建 Pull Request", "when": "workspace" },
+      { "id": "gitee.issue.create", "title": "Gitee: 新建 Issue", "when": "workspace" },
+      { "id": "gitee.auth.status", "title": "Gitee: 检查认证与令牌状态", "when": "global" },
+      { "id": "gitee.bridge.info", "title": "Gitee: 查看 CLI 与 MCP 桥接信息", "when": "global" }
+    ],
+    "events": [
+      { "on": "workspace.changed" }
+    ],
+    "hooks": [
+      { "event": "agent.launch.before", "onError": "pass" }
+    ],
+    "settings": [
+      {
+        "key": "defaultMergeMethod",
+        "title": "默认 PR 合并方式",
+        "description": "在面板、CLI 或 MCP 合并 PR 未显式指定时的默认方式。",
+        "type": "string",
+        "default": "merge",
+        "enum": ["merge", "squash", "rebase"],
+        "enumLabels": ["标准合并 (merge)", "扁平化合并 (squash)", "变基合并 (rebase)"]
+      },
+      {
+        "key": "pruneSourceBranch",
+        "title": "合并 PR 后默认删除源分支",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "closeRelatedIssue",
+        "title": "合并 PR 后默认关闭关联 Issue",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "defaultAgent",
+        "title": "从 Issue/PR 启动的默认 Agent",
+        "description": "配置后，在 Issue/PR 详情中可直接一键创建工作区并启动对应编程 Agent。",
+        "type": "string",
+        "default": "",
+        "enum": ["", "claude", "codex", "antigravity", "opencode", "pi"],
+        "enumLabels": ["不自动启动", "Claude Code", "Codex", "Antigravity", "OpenCode", "Pi"]
+      },
+      {
+        "key": "enableBridge",
+        "title": "启用本地 CLI/MCP 鉴权桥接",
+        "description": "通过受保护的本地 Unix Socket 让 MCP Server 与 orca-gitee CLI 安全复用系统钥匙串令牌，不暴露原始 PAT。",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "injectCliPath",
+        "title": "为 Orca 启动的 Agent 注入 Gitee 连接器环境变量",
+        "description": "在 agent.launch.before 钩子中注入 GITEE_CONNECTOR_CLI 与 GITEE_CONNECTOR_STATE_DIR，便于 Agent 直接调用 orca-gitee CLI。",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "perPage",
+        "title": "列表每页加载条数",
+        "type": "integer",
+        "default": 20,
+        "minimum": 10,
+        "maximum": 50
+      }
+    ],
+    "mcpServers": [
+      {
+        "name": "gitee",
+        "command": "node",
+        "args": [
+          "-e",
+          "import('node:url').then(async({pathToFileURL:u})=>{const p=(await import('node:path')).join((await import('node:os')).homedir(),'.orca','gitee','mcp-launcher.mjs');await import(u(p).href)})"
+        ]
+      }
     ]
   },
   "capabilities": [
     { "kind": "workspace:read" },
-    { "kind": "secrets:own" }
+    { "kind": "workspace:create" },
+    { "kind": "agent:launch" },
+    { "kind": "secrets:own" },
+    { "kind": "settings:own" }
   ]
 }
