@@ -1,6 +1,6 @@
 import {
-  API_ORIGIN, cleanText, encodeSeg, giteeRequest, hasNextPage, loginOf, mapLabels,
-  normalizePage, requireIssueNumber, requirePositiveInt, requireRepository, requireToken, STATES
+  API_ORIGIN, cleanText, createCancelledError, encodeSeg, giteeRequest, hasNextPage, loginOf, mapLabels,
+  normalizePage, requireIssueNumber, requireOptionalBoolean, requirePathSegment, requirePositiveInt, requireRepository, requireToken, STATES
 } from './http.mjs'
 
 function mapIssueSummary(row, repository) {
@@ -119,8 +119,16 @@ export async function updateIssue(input, token) {
     payload.state = input.state
   }
   if (typeof input.assignee === 'string') payload.assignee = input.assignee.trim()
-  if (Array.isArray(input.labels)) payload.labels = input.labels.join(',')
-  else if (typeof input.labels === 'string') payload.labels = input.labels.trim()
+  const clearLabels = requireOptionalBoolean(input.clearLabels, 'clearLabels')
+  if (Array.isArray(input.labels) || typeof input.labels === 'string') {
+    const normalized = (Array.isArray(input.labels) ? input.labels : input.labels.split(','))
+      .map(v => typeof v === 'string' ? v.trim() : '')
+      .filter(Boolean)
+    if (!normalized.length && clearLabels !== true) {
+      throw new Error('清空 Issue 标签需要显式确认（clearLabels: true），防止普通编辑误清空标签。')
+    }
+    payload.labels = normalized.join(',')
+  }
   if (input.milestone !== undefined && input.milestone !== null && input.milestone !== '') {
     payload.milestone = requirePositiveInt(input.milestone, '里程碑编号')
   }
@@ -212,25 +220,46 @@ export async function listIssueLinkedPulls(input, token = null) {
   return { repository, number, items }
 }
 
-export async function setIssueLabels(input, token) {
+export async function setIssueLabels(input, token, opts) {
+  const signal = opts?.signal
+  if (signal?.aborted) throw createCancelledError()
   const tok = requireToken(token, '更新 Issue 标签')
   const { repository, owner, repo } = requireRepository(input?.repository)
   const number = requireIssueNumber(input?.number)
-  const mode = input?.mode || 'replace'
-  const labels = Array.isArray(input?.labels)
-    ? input.labels.map(v => String(v).trim()).filter(Boolean)
-    : []
+  const mode = input?.mode
+  if (mode !== 'add' && mode !== 'replace' && mode !== 'remove') {
+    throw new Error('标签操作模式无效，仅支持 add、replace 或 remove。')
+  }
+  if (!Array.isArray(input?.labels)) {
+    throw new Error('labels 参数必须为标签名称数组。')
+  }
+  const labels = input.labels.map(v => typeof v === 'string' ? v.trim() : '').filter(Boolean)
+  if ((mode === 'add' || mode === 'remove') && !labels.length) {
+    throw new Error(mode === 'remove' ? '请指定要移除的标签名称。' : '请指定至少一个要添加的标签。')
+  }
+  if (mode === 'replace' && !labels.length && input.clearAll !== true) {
+    throw new Error('清空全部标签需要显式确认（clearAll: true），防止误清空。')
+  }
   if (mode === 'remove') {
-    if (!labels.length) throw new Error('请指定要移除的标签名称。')
-    for (const name of labels) {
-      await giteeRequest({
-        method: 'DELETE',
-        path: `/repos/${owner}/${repo}/issues/${number}/labels/${encodeSeg(name)}`,
-        token: tok,
-        expectEmpty: true
-      })
+    const validated = labels.map(name => requirePathSegment(name, '标签名称'))
+    const removed = []
+    const failed = []
+    for (const name of validated) {
+      if (signal?.aborted) throw createCancelledError()
+      try {
+        await giteeRequest({
+          method: 'DELETE',
+          path: `/repos/${owner}/${repo}/issues/${number}/labels/${encodeSeg(name)}`,
+          token: tok,
+          expectEmpty: true
+        })
+        removed.push(name)
+      } catch (err) {
+        failed.push({ name, error: err instanceof Error ? err.message : String(err) })
+      }
     }
-    return { repository, number, labels, mode }
+    if (failed.length && !removed.length) throw new Error(failed[0].error)
+    return { repository, number, labels: removed, removed, failed, mode }
   }
   const method = mode === 'add' ? 'POST' : 'PUT'
   const { data } = await giteeRequest({

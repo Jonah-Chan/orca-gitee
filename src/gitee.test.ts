@@ -1,9 +1,9 @@
 import { afterEach, assert, test } from 'orca/testing'
 import {
-  createBranch, createIssue, createIssueComment, createPull, createPullComment, createRelease,
-  getCurrentUser, getFileContent, getIssue, getPull, getRepository, listCheckRuns, listItems,
-  listPullFiles, managePullReviewers, mergePull, parseRepository, resolvePullComment,
-  reviewPull, searchIssues, setIssueLabels, testPull, updateIssue, updatePull
+  apiRequest, compareRefs, createBranch, createIssue, createIssueComment, createPull, createPullComment,
+  createRelease, getCommit, getCurrentUser, getFileContent, getIssue, getPull, getRepository, listCheckRuns,
+  listItems, listPullFiles, managePullReviewers, mergePull, parseRepository, resolvePullComment,
+  reviewPull, searchIssues, setIssueLabels, setPullLabels, testPull, updateIssue, updatePull
 } from './gitee'
 import type { Kind, State } from './protocol'
 
@@ -195,4 +195,137 @@ test('supports user, repo, branches, check-runs, contents, releases, search and 
   assert.equal((await getFileContent({ repository: 'team/app', path: 'README.md' }, 'pat')).content, '# Hello')
   assert.equal((await createRelease({ repository: 'team/app', tagName: 'v0.2.0', targetCommitish: 'main' }, 'pat')).release.tagName, 'v0.2.0')
   assert.equal((await searchIssues({ q: 'hit', repository: 'team/app' }, 'pat')).items[0].number, 'I1')
+})
+
+test('supports cross-fork PR head, strict booleans/modes, diff anchors, binary contents and safe apiRequest', async () => {
+  globalThis.fetch = async (url, options) => {
+    const u = String(url)
+    if (u.endsWith('/pulls') && options?.method === 'POST') {
+      const body = JSON.parse(String(options.body))
+      assert.equal(body.head, 'forker/app:main')
+      assert.equal(body.base, 'main')
+      return Response.json({ id: 9001, number: 55, title: body.title, state: 'open', user: { login: 'forker' }, head: { ref: 'main', sha: 'a1', repo: { full_name: 'forker/app' } }, base: { ref: 'main', sha: 'b2', repo: { full_name: 'team/app' } } })
+    }
+    if (u.endsWith('/pulls/55/comments') && options?.method === 'POST') {
+      return Response.json({ id: 10, body: 'line note', user: { login: 'rev' }, path: 'a.ts', position: '8', commit_id: 'a1', resolved: false })
+    }
+    if (u.includes('/compare/')) {
+      return Response.json({ truncated: true, commits: [], files: [{ filename: 'big.txt', status: 'modified', additions: 1, deletions: 0, patch: '', truncated: true }] })
+    }
+    if (u.includes('/contents/')) {
+      return Response.json({ path: 'a.bin', name: 'a.bin', sha: 's1', encoding: 'base64', content: Buffer.from([0, 1, 2, 255]).toString('base64') })
+    }
+    if (u.includes('/commits/abc123')) {
+      return Response.json({ sha: 'abc123', commit: { message: 'fix', author: { name: 'dev', date: '2026-12-04' } }, stats: { additions: 2, deletions: 1, total: 3 }, files: [] })
+    }
+    if (u.endsWith('/repos/team/app')) {
+      return Response.json({ full_name: 'team/app', default_branch: 'main', private: false })
+    }
+    if (u.endsWith('/releases')) {
+      const body = JSON.parse(String(options?.body))
+      assert.equal(body.target_commitish, 'main')
+      return Response.json({ id: 1, tag_name: 'v1.0.0', name: 'v1.0.0', target_commitish: 'main', prerelease: false })
+    }
+    return Response.json({ ok: true })
+  }
+
+  const forkPr = await createPull({ repository: 'team/app', title: 'fork pr', head: 'forker/app:main', base: 'main' }, 'pat')
+  assert.equal(forkPr.pull.id, 9001)
+  assert.equal(forkPr.pull.headRepo, 'forker/app')
+
+  const diffCmt = await createPullComment({ repository: 'team/app', number: 55, body: 'line note', commitId: 'a1', path: 'a.ts', position: 8 }, 'pat')
+  assert.equal(diffCmt.comment.position, 8)
+  await assert.rejects(createPullComment({ repository: 'team/app', number: 55, body: 'partial', path: 'a.ts' }, 'pat'), /必须同时提供/)
+
+  await assert.rejects(reviewPull({ repository: 'team/app', number: 55, force: 'false' as unknown as boolean }, 'pat'), /布尔值/)
+  await assert.rejects(setIssueLabels({ repository: 'team/app', number: 'I1', labels: [], mode: 'replace' }, 'pat'), /clearAll/)
+  await assert.rejects(setPullLabels({ repository: 'team/app', number: 55, labels: ['.'], mode: 'remove' }, 'pat'), /点段|无效/)
+  await assert.rejects(managePullReviewers({ repository: 'team/app', number: 55, role: 'invalid' as 'assignees', action: 'add', users: ['a'] }, 'pat'), /角色无效/)
+  await assert.rejects(apiRequest({ path: '/repos/team/app/../../user' }, 'pat'), /非法点段/)
+
+  const cmp = await compareRefs({ repository: 'team/app', base: 'main', head: 'dev' }, 'pat')
+  assert.equal(cmp.truncated, true)
+  assert.equal(cmp.files[0].truncated, true)
+
+  const bin = await getFileContent({ repository: 'team/app', path: 'a.bin' }, 'pat')
+  assert.equal(bin.isBinary, true)
+  assert.equal(bin.content, '')
+  assert.ok(typeof bin.contentBase64 === 'string' && bin.contentBase64.length > 0)
+
+  const commit = await getCommit({ repository: 'team/app', sha: 'abc123' }, 'pat')
+  assert.equal(commit.commit.stats?.total, 3)
+
+  const rel = await createRelease({ repository: 'team/app', tagName: 'v1.0.0' }, 'pat')
+  assert.equal(rel.release.targetCommitish, 'main')
+})
+
+test('blocks accidental label clearing on updateIssue and updatePull unless clearLabels is explicitly true', async () => {
+  const sent: { url: string; body: Record<string, unknown> }[] = []
+  globalThis.fetch = async (url, options) => {
+    sent.push({ url: String(url), body: JSON.parse(String(options?.body || '{}')) })
+    if (String(url).includes('/pulls/')) {
+      return Response.json({ id: 1, number: 5, title: 'p', state: 'open', user: { login: 'u' }, head: { ref: 'a', sha: '1' }, base: { ref: 'b', sha: '2' } })
+    }
+    return Response.json({ number: 'I1', title: 'i', state: 'open', user: { login: 'u' } })
+  }
+  await assert.rejects(updateIssue({ repository: 'team/app', number: 'I1', labels: [] }, 'pat'), /clearLabels/)
+  await assert.rejects(updateIssue({ repository: 'team/app', number: 'I1', labels: ' , ' }, 'pat'), /clearLabels/)
+  await assert.rejects(updatePull({ repository: 'team/app', number: 5, labels: [] }, 'pat'), /clearLabels/)
+  await assert.rejects(updatePull({ repository: 'team/app', number: 5, labels: ['bug'], clearLabels: 'true' as unknown as boolean }, 'pat'), /布尔值/)
+  assert.equal(sent.length, 0, 'blocked updates must not call Gitee API')
+
+  await updateIssue({ repository: 'team/app', number: 'I1', labels: [], clearLabels: true }, 'pat')
+  await updatePull({ repository: 'team/app', number: 5, labels: [], clearLabels: true }, 'pat')
+  assert.equal(sent.length, 2)
+  assert.equal(sent[0].body.labels, '')
+  assert.equal(sent[1].body.labels, '')
+})
+
+test('never fabricates master when default_branch is absent and aborts pre-write GET on cancel', async () => {
+  const methods: string[] = []
+  globalThis.fetch = async (url, options) => {
+    const m = options?.method || 'GET'
+    methods.push(`${m} ${String(url)}`)
+    if (m === 'GET' && String(url).endsWith('/repos/team/empty')) {
+      return Response.json({ full_name: 'team/empty', private: false })
+    }
+    return Response.json({ ok: true })
+  }
+  const info = await getRepository('team/empty', 'pat')
+  assert.equal(info.defaultBranch, '', 'missing default_branch must stay empty, not master')
+  await assert.rejects(createBranch({ repository: 'team/empty', branchName: 'feat/a' }, 'pat'), /默认分支/)
+  await assert.rejects(createRelease({ repository: 'team/empty', tagName: 'v1.0.0' }, 'pat'), /默认分支/)
+  assert.equal(methods.some(m => m.startsWith('POST ')), false, 'must not POST branch or release without real default_branch')
+
+  // Abort during pre-write GET in createRelease must never issue POST /releases
+  const postCalls: string[] = []
+  const ctrl = new AbortController()
+  globalThis.fetch = async (url, options) => {
+    const m = options?.method || 'GET'
+    if (m === 'POST') postCalls.push(String(url))
+    return new Promise((_resolve, reject) => {
+      options?.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
+      ctrl.abort('cancelled')
+    })
+  }
+  await assert.rejects(createRelease({ repository: 'team/app', tagName: 'v1.0.1' }, 'pat', { signal: ctrl.signal }), /已取消/)
+  assert.equal(postCalls.length, 0, 'aborted pre-write GET must never trigger POST /releases')
+
+  // Multi-label remove must check signal before each unsent DELETE
+  for (const kind of ['issue', 'pull'] as const) {
+    const delCtrl = new AbortController()
+    const deleted: string[] = []
+    globalThis.fetch = async (url) => {
+      deleted.push(String(url))
+      delCtrl.abort('cancelled')
+      return new Response(null, { status: 204 })
+    }
+    await assert.rejects(
+      kind === 'issue'
+        ? setIssueLabels({ repository: 'team/app', number: 'I1', labels: ['a', 'b'], mode: 'remove' }, 'pat', { signal: delCtrl.signal })
+        : setPullLabels({ repository: 'team/app', number: 1, labels: ['a', 'b'], mode: 'remove' }, 'pat', { signal: delCtrl.signal }),
+      /已取消/
+    )
+    assert.equal(deleted.length, 1, `cancelled ${kind} label remove must not send second DELETE`)
+  }
 })

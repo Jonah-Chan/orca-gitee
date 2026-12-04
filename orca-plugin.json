@@ -4,7 +4,7 @@
   "id": "gitee",
   "name": "Gitee 连接器",
   "version": "0.2.0",
-  "description": "全功能 Orca Gitee 连接器：提供右侧栏读写工作台、39 个 Agent MCP 工具、orca-gitee CLI、状态栏同步与 Issue/PR 工作区联动。",
+  "description": "Orca Gitee 连接器，提供侧栏管理、Agent MCP 工具、orca-gitee CLI、状态栏同步与 Issue/PR 工作区关联。",
   "license": "MIT",
   "engines": { "orca": ">=1.4.287" },
   "execution": "trusted-worker",
@@ -64,7 +64,7 @@
       {
         "key": "enableBridge",
         "title": "启用本地 CLI/MCP 鉴权桥接",
-        "description": "通过受保护的本地 Unix Socket 让 MCP Server 与 orca-gitee CLI 安全复用系统钥匙串令牌，不暴露原始 PAT。",
+        "description": "让 Gitee MCP 与 CLI 通过本地 Unix Socket 或 Windows 命名管道使用系统钥匙串中的令牌。关闭后仍可直连公开仓库，或从环境变量 GITEE_TOKEN 认证。",
         "type": "boolean",
         "default": true
       },
@@ -90,7 +90,7 @@
         "command": "node",
         "args": [
           "-e",
-          "import('node:url').then(async({pathToFileURL:u})=>{const p=(await import('node:path')).join((await import('node:os')).homedir(),'.orca','gitee','mcp-launcher.mjs');await import(u(p).href)})"
+          "import('node:url').then(async({pathToFileURL})=>{const {join,resolve}=await import('node:path');const {homedir}=await import('node:os');const dir=process.env.ORCA_GITEE_STATE_DIR||process.env.GITEE_CONNECTOR_STATE_DIR||join(homedir(),'.orca','gitee');await import(pathToFileURL(resolve(dir,'mcp-launcher.mjs')).href)})"
         ]
       }
     ]
@@ -100,6 +100,7 @@
     { "kind": "workspace:create" },
     { "kind": "agent:launch" },
     { "kind": "secrets:own" },
+    { "kind": "storage:own" },
     { "kind": "settings:own" }
   ]
 }

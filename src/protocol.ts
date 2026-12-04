@@ -31,16 +31,27 @@ export type BridgeStatus = {
   toolCount: number
 }
 
+export type WorkspaceLinkRecord = {
+  kind: 'issue' | 'pull'
+  repository: string
+  number: string
+  title: string
+  url: string
+}
+
 export type ContextResult = {
   repository: string | null
   hasToken: boolean
+  source?: 'cwd' | 'focused-workspace'
   currentBranch?: string | null
   defaultBranch?: string | null
   headSubject?: string | null
+  headBody?: string | null
   workspaceId?: string | null
   projectId?: string | null
   user?: GiteeUser | null
   currentBranchPr?: PrSummary | null
+  linkedItem?: WorkspaceLinkRecord | null
   bridge?: BridgeStatus
   settings?: ConnectorSettings
 }
@@ -49,7 +60,9 @@ export type IssueDetailPayload = {
   repository: string
   issue: IssueDetail
   comments: CommentItem[]
+  commentsHasNext?: boolean
   linkedPulls: { number: number; title: string; state: string; url: string }[]
+  sectionErrors?: Record<string, string>
 }
 
 export type PullDetailPayload = {
@@ -58,8 +71,11 @@ export type PullDetailPayload = {
   files: DiffFileItem[]
   commits: CommitItem[]
   comments: PrCommentItem[]
+  commentsHasNext?: boolean
   linkedIssues: { number: string; title: string; state: string; url: string }[]
+  linkedIssuesHasNext?: boolean
   checks: CheckRunItem[]
+  sectionErrors?: Record<string, string>
 }
 
 export type RepoInfoPayload = {
@@ -76,11 +92,11 @@ declare module 'orca' {
       input: { repository: string; kind: Kind; state: State; page: number; perPage?: number; q?: string }
       output: { items: Item[]; hasNext: boolean; repository: string }
     }
-    'gitee.token': { input: { token: string }; output: { hasToken: boolean; user?: GiteeUser | null } }
+    'gitee.token': { input: { token: string; verify?: boolean }; output: { hasToken: boolean; user?: GiteeUser | null } }
     'gitee.auth.status': { output: { hasToken: boolean; user: GiteeUser | null } }
     'gitee.repo.info': { input: { repository: string }; output: RepoInfoPayload }
     'gitee.repo.branch.create': {
-      input: { repository: string; branchName: string; refs: string }
+      input: { repository: string; branchName: string; refs?: string }
       output: { branch: BranchItem & { repository: string } }
     }
     'gitee.repo.release.create': {
@@ -100,19 +116,31 @@ declare module 'orca' {
       output: { repository: string; issue: IssueDetail }
     }
     'gitee.issues.update': {
-      input: { repository: string; number: string; title?: string; body?: string; state?: string; assignee?: string; labels?: string | string[] }
+      input: { repository: string; number: string; title?: string; body?: string; state?: string; assignee?: string; labels?: string | string[]; clearLabels?: boolean }
       output: { repository: string; issue: IssueDetail }
     }
     'gitee.issues.comment.create': {
       input: { repository: string; number: string; body: string }
       output: { repository: string; number: string; comment: CommentItem }
     }
+    'gitee.issues.comment.update': {
+      input: { repository: string; commentId: number; body: string }
+      output: { repository: string; comment: CommentItem }
+    }
+    'gitee.issues.comment.delete': {
+      input: { repository: string; commentId: number }
+      output: { repository: string; commentId: number; deleted: boolean }
+    }
+    'gitee.issues.labels.set': {
+      input: { repository: string; number: string; labels: string[]; mode: 'add' | 'replace' | 'remove'; clearAll?: boolean }
+      output: { repository: string; number: string; labels: string[]; removed?: string[]; failed?: { name: string; error: string }[]; mode: string }
+    }
     'gitee.pulls.list': {
-      input: { repository: string; state?: string; page?: number; perPage?: number; head?: string; base?: string; author?: string }
+      input: { repository: string; state?: string; page?: number; perPage?: number; head?: string; base?: string; author?: string; assignee?: string; tester?: string }
       output: { repository: string; items: PrSummary[]; hasNext: boolean }
     }
     'gitee.pulls.detail': {
-      input: { repository: string; number: number | string }
+      input: { repository: string; number: number | string; includeFiles?: boolean; includeCommits?: boolean; includeComments?: boolean; includeChecks?: boolean; maxPatchChars?: number }
       output: PullDetailPayload
     }
     'gitee.pulls.create': {
@@ -124,7 +152,7 @@ declare module 'orca' {
       output: { repository: string; pull: PrDetail }
     }
     'gitee.pulls.update': {
-      input: { repository: string; number: number | string; title?: string; body?: string; state?: 'open' | 'closed'; draft?: boolean; labels?: string | string[] }
+      input: { repository: string; number: number | string; title?: string; body?: string; state?: 'open' | 'closed'; draft?: boolean; labels?: string | string[]; clearLabels?: boolean }
       output: { repository: string; pull: PrDetail }
     }
     'gitee.pulls.merge': {
@@ -143,9 +171,29 @@ declare module 'orca' {
       input: { repository: string; number: number | string; body: string; commitId?: string; path?: string; position?: number }
       output: { repository: string; number: number; comment: PrCommentItem }
     }
+    'gitee.pulls.comment.update': {
+      input: { repository: string; commentId: number; body: string }
+      output: { repository: string; comment: PrCommentItem }
+    }
+    'gitee.pulls.comment.delete': {
+      input: { repository: string; commentId: number }
+      output: { repository: string; commentId: number; deleted: boolean }
+    }
     'gitee.pulls.comment.resolve': {
       input: { repository: string; commentId: number; resolved: boolean }
       output: { repository: string; commentId: number; resolved: boolean }
+    }
+    'gitee.pulls.reviewers': {
+      input: { repository: string; number: number | string; role: 'assignees' | 'testers'; action: 'add' | 'remove'; users: string[] }
+      output: { repository: string; number: number; role: string; action: string; users: string[] }
+    }
+    'gitee.pulls.labels.set': {
+      input: { repository: string; number: number | string; labels: string[]; mode: 'add' | 'replace' | 'remove'; clearAll?: boolean }
+      output: { repository: string; number: number; labels: string[]; removed?: string[]; failed?: { name: string; error: string }[]; mode: string }
+    }
+    'gitee.repos.list': {
+      input: { q?: string; page?: number; perPage?: number } | undefined
+      output: { items: { repository: string; description: string; defaultBranch: string; private: boolean; stars: number; updatedAt: string; url: string }[]; hasNext: boolean }
     }
     'gitee.workspace.createFromIssue': {
       input: { repository: string; number: string; launchAgent?: boolean; agent?: string }

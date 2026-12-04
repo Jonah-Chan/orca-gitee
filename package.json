@@ -3,6 +3,7 @@
   "version": "0.2.0",
   "private": true,
   "type": "module",
+  "engines": { "node": ">=18.18.0" },
   "bin": {
     "orca-gitee": "./bin/orca-gitee.mjs",
     "orca-gitee-mcp": "./bin/orca-gitee-mcp.mjs"

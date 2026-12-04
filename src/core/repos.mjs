@@ -1,5 +1,5 @@
 import {
-  API_ORIGIN, cleanText, encodeSeg, giteeRequest, hasNextPage, loginOf,
+  API_ORIGIN, cleanText, createCancelledError, encodeSeg, giteeRequest, hasNextPage, loginOf,
   mapLabels, normalizePage, requireRef, requireRepository, requireToken
 } from './http.mjs'
 
@@ -18,9 +18,9 @@ export async function getCurrentUser(token) {
   }
 }
 
-export async function getRepository(repoInput, token = null) {
+export async function getRepository(repoInput, token = null, opts) {
   const { repository, owner, repo } = requireRepository(repoInput)
-  const { data } = await giteeRequest({ path: `/repos/${owner}/${repo}`, token })
+  const { data } = await giteeRequest({ path: `/repos/${owner}/${repo}`, token, signal: opts?.signal })
   if (!data || typeof data !== 'object' || typeof data.full_name !== 'string') {
     throw new Error('Gitee 返回的仓库信息格式无效。')
   }
@@ -29,7 +29,7 @@ export async function getRepository(repoInput, token = null) {
     fullName: data.full_name,
     name: cleanText(data.name, repo),
     description: cleanText(data.description),
-    defaultBranch: cleanText(data.default_branch, 'master'),
+    defaultBranch: cleanText(data.default_branch),
     private: Boolean(data.private),
     fork: Boolean(data.fork),
     stars: typeof data.stargazers_count === 'number' ? data.stargazers_count : 0,
@@ -65,7 +65,7 @@ export async function listUserRepositories(input = {}, token) {
   const items = data.map(row => ({
     repository: cleanText(row?.full_name),
     description: cleanText(row?.description),
-    defaultBranch: cleanText(row?.default_branch, 'master'),
+    defaultBranch: cleanText(row?.default_branch),
     private: Boolean(row?.private),
     stars: typeof row?.stargazers_count === 'number' ? row.stargazers_count : 0,
     updatedAt: cleanText(row?.updated_at),
@@ -92,11 +92,20 @@ export async function listBranches(repoInput, input = {}, token = null) {
   return { repository, items, hasNext: hasNextPage(response, page, items.length, perPage) }
 }
 
-export async function createBranch(input, token) {
+export async function createBranch(input, token, opts) {
+  const signal = opts?.signal
+  if (signal?.aborted) throw createCancelledError()
   const tok = requireToken(token, '创建分支')
   const { repository, owner, repo } = requireRepository(input?.repository)
   const branchName = requireRef(input?.branchName, '新分支名')
-  const refs = requireRef(input?.refs || 'master', '起点分支或提交')
+  let refs = typeof input?.refs === 'string' && input.refs.trim() ? requireRef(input.refs, '起点分支或提交') : ''
+  if (!refs) {
+    const repoDetail = await getRepository(repository, tok, { signal })
+    if (signal?.aborted) throw createCancelledError()
+    if (!repoDetail.defaultBranch) throw new Error('无法确定仓库默认分支，请显式传入 refs。')
+    refs = requireRef(repoDetail.defaultBranch, '仓库默认分支')
+  }
+  if (signal?.aborted) throw createCancelledError()
   const { data } = await giteeRequest({
     method: 'POST',
     path: `/repos/${owner}/${repo}/branches`,
@@ -175,6 +184,36 @@ export async function listCommits(input, token = null) {
   return { repository, items, hasNext: hasNextPage(response, page, items.length, perPage) }
 }
 
+export async function getCommit(input, token = null) {
+  const { repository, owner, repo } = requireRepository(input?.repository)
+  const sha = requireRef(input?.sha, '提交 SHA')
+  const { data } = await giteeRequest({ path: `/repos/${owner}/${repo}/commits/${encodeSeg(sha)}`, token })
+  if (!data || typeof data !== 'object' || typeof data.sha !== 'string') {
+    throw new Error('Gitee 返回的提交详情格式无效。')
+  }
+  const files = Array.isArray(data.files) ? data.files.map(f => ({
+    filename: cleanText(f?.filename),
+    status: cleanText(f?.status),
+    additions: typeof f?.additions === 'number' ? f.additions : 0,
+    deletions: typeof f?.deletions === 'number' ? f.deletions : 0,
+    patch: cleanText(f?.patch)
+  })) : []
+  return {
+    repository,
+    commit: {
+      sha: data.sha,
+      message: cleanText(data.commit?.message),
+      author: cleanText(data.commit?.author?.name, loginOf(data.author)),
+      date: cleanText(data.commit?.author?.date),
+      stats: data.stats && typeof data.stats === 'object'
+        ? { additions: Number(data.stats.additions) || 0, deletions: Number(data.stats.deletions) || 0, total: Number(data.stats.total) || 0 }
+        : null,
+      files,
+      url: `${API_ORIGIN}/${repository}/commit/${encodeSeg(data.sha)}`
+    }
+  }
+}
+
 export async function compareRefs(input, token = null) {
   const { repository, owner, repo } = requireRepository(input?.repository)
   const base = requireRef(input?.base, '基准引用')
@@ -195,16 +234,20 @@ export async function compareRefs(input, token = null) {
     status: cleanText(f?.status),
     additions: typeof f?.additions === 'number' ? f.additions : 0,
     deletions: typeof f?.deletions === 'number' ? f.deletions : 0,
-    patch: cleanText(f?.patch)
+    patch: cleanText(f?.patch),
+    truncated: Boolean(f?.truncated)
   })) : []
-  return { repository, base, head, commits, files }
+  return { repository, base, head, truncated: Boolean(data.truncated), commits, files }
 }
 
 export async function getFileContent(input, token = null) {
   const { repository, owner, repo } = requireRepository(input?.repository)
-  const rawPath = typeof input?.path === 'string' ? input.path.trim().replace(/^\/+/, '') : ''
-  if (rawPath.split('/').some(seg => seg === '..')) throw new Error('文件路径无效。')
-  const encodedPath = rawPath ? '/' + rawPath.split('/').map(encodeSeg).join('/') : ''
+  const rawPath = typeof input?.path === 'string' ? input.path.replace(/^\/+/, '') : ''
+  const segments = rawPath ? rawPath.split('/') : []
+  if (segments.some(seg => !seg || seg === '.' || seg === '..' || /[\\\x00-\x1f\x7f]/.test(seg))) {
+    throw new Error('文件路径无效，禁止包含空段、点段或控制字符。')
+  }
+  const encodedPath = segments.length ? '/' + segments.map(encodeSeg).join('/') : ''
   const { data } = await giteeRequest({
     path: `/repos/${owner}/${repo}/contents${encodedPath}`,
     query: { ref: input?.ref },
@@ -225,9 +268,17 @@ export async function getFileContent(input, token = null) {
     }
   }
   if (!data || typeof data !== 'object') throw new Error('Gitee 返回的文件内容格式无效。')
-  const content = typeof data.content === 'string' && data.encoding === 'base64'
-    ? Buffer.from(data.content, 'base64').toString('utf8')
-    : cleanText(data.content)
+  const encoding = cleanText(data.encoding)
+  let content = cleanText(data.content)
+  let contentBase64 = null
+  let isBinary = false
+  if (typeof data.content === 'string' && encoding === 'base64') {
+    const cleanB64 = data.content.replace(/\s+/g, '')
+    const buf = Buffer.from(cleanB64, 'base64')
+    isBinary = buf.includes(0)
+    contentBase64 = cleanB64
+    content = isBinary ? '' : buf.toString('utf8')
+  }
   return {
     repository,
     kind: 'file',
@@ -235,7 +286,10 @@ export async function getFileContent(input, token = null) {
     name: cleanText(data.name),
     sha: cleanText(data.sha),
     size: typeof data.size === 'number' ? data.size : content.length,
-    content
+    encoding: encoding || 'utf8',
+    isBinary,
+    content,
+    contentBase64
   }
 }
 
@@ -292,12 +346,23 @@ export async function listReleases(input, token = null) {
   return { repository, items, hasNext: hasNextPage(response, page, items.length, perPage) }
 }
 
-export async function createRelease(input, token) {
+export async function createRelease(input, token, opts) {
+  const signal = opts?.signal
+  if (signal?.aborted) throw createCancelledError()
   const tok = requireToken(token, '创建 Release')
   const { repository, owner, repo } = requireRepository(input?.repository)
   const tagName = requireRef(input?.tagName, 'Tag 名称')
   const name = typeof input?.name === 'string' && input.name.trim() ? input.name.trim() : tagName
-  const target = requireRef(input?.targetCommitish || 'master', '目标分支或提交')
+  let target = typeof input?.targetCommitish === 'string' && input.targetCommitish.trim()
+    ? requireRef(input.targetCommitish, '目标分支或提交')
+    : ''
+  if (!target) {
+    const repoDetail = await getRepository(repository, tok, { signal })
+    if (signal?.aborted) throw createCancelledError()
+    if (!repoDetail.defaultBranch) throw new Error('无法确定仓库默认分支，请显式传入 targetCommitish。')
+    target = requireRef(repoDetail.defaultBranch, '仓库默认分支')
+  }
+  if (signal?.aborted) throw createCancelledError()
   const { data } = await giteeRequest({
     method: 'POST',
     path: `/repos/${owner}/${repo}/releases`,
@@ -377,7 +442,7 @@ export async function searchRepositories(input, token = null) {
   const items = data.map(r => ({
     repository: cleanText(r?.full_name),
     description: cleanText(r?.description),
-    defaultBranch: cleanText(r?.default_branch, 'master'),
+    defaultBranch: cleanText(r?.default_branch),
     private: Boolean(r?.private),
     stars: typeof r?.stargazers_count === 'number' ? r.stargazers_count : 0,
     updatedAt: cleanText(r?.updated_at),

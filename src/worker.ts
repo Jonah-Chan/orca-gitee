@@ -1,15 +1,18 @@
 import type { OrcaWorkerApi } from 'orca/worker'
-import { existsSync } from 'node:fs'
+import { statSync } from 'node:fs'
+import { join } from 'node:path'
 import * as gitee from './core/index.mjs'
 import {
-  getDefaultBinDir, getDefaultStateDir, shouldAutoStartBridge, startBridge, type BridgeHandle
+  ensureMcpLauncher, getDefaultBinDir, getDefaultStateDir, shouldPrepareLaunchers, startBridge, type BridgeHandle
 } from './bridge'
 import type { BridgeStatus, ConnectorSettings } from './protocol'
-import { buildContext, DEFAULT_SETTINGS, dispatchConnectorAction, MCP_TOOL_COUNT, type ServiceDeps } from './service'
+import { findCurrentBranchPull } from './core/bridge-client.mjs'
+import { buildContext, DEFAULT_SETTINGS, dispatchConnectorAction, isLocalWorkspace, MCP_TOOL_COUNT, type ServiceDeps } from './service'
 import { workspaceGitContext } from './workspace'
 
 const TOKEN_KEY = 'gitee.token'
 let activeBridge: BridgeHandle | null = null
+let bridgeSync = Promise.resolve()
 let cachedSettings: ConnectorSettings = { ...DEFAULT_SETTINGS }
 
 function normalizeSettings(raw: Record<string, unknown> | undefined): ConnectorSettings {
@@ -26,12 +29,17 @@ function normalizeSettings(raw: Record<string, unknown> | undefined): ConnectorS
   }
 }
 
-export async function deactivate(): Promise<void> {
+async function closeBridge(): Promise<void> {
   if (activeBridge) {
     const handle = activeBridge
     activeBridge = null
     await handle.close()
   }
+}
+
+export async function deactivate(): Promise<void> {
+  await bridgeSync
+  await closeBridge()
 }
 
 export default async function activate(orca: OrcaWorkerApi): Promise<void> {
@@ -62,9 +70,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     return {
       active: false,
       stateDir,
-      socketPath: isWin ? `\\\\.\\pipe\\orca-gitee-${process.pid}` : `${stateDir}/bridge.sock`,
-      cliPath: `${binDir}/${isWin ? 'orca-gitee.cmd' : 'orca-gitee'}`,
-      mcpLauncherPath: `${stateDir}/mcp-launcher.mjs`,
+      socketPath: '',
+      cliPath: join(binDir, isWin ? 'orca-gitee.cmd' : 'orca-gitee'),
+      mcpLauncherPath: join(stateDir, 'mcp-launcher.mjs'),
       toolCount: MCP_TOOL_COUNT
     }
   }
@@ -85,9 +93,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       let prLabel = ''
       let tone: 'neutral' | 'accent' | 'success' = 'neutral'
       if (ws.currentBranch) {
-        const pulls = await gitee.listPulls({ repository: ws.repository, state: 'open', head: ws.currentBranch, page: 1, perPage: 1 }, token).catch(() => null)
-        if (pulls?.items[0]) {
-          prLabel = ` PR #${pulls.items[0].number}`
+        const pull = await findCurrentBranchPull(ws.repository, ws.currentBranch, token).catch(() => null)
+        if (pull) {
+          prLabel = ` PR #${pull.number}`
           tone = 'accent'
         }
       }
@@ -140,6 +148,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     if (!input || typeof input.token !== 'string') throw new Error('请输入有效的个人访问令牌。')
     const token = input.token.trim()
     if (token && !/^[\x21-\x7e]+$/.test(token)) throw new Error('个人访问令牌只能包含无空格的 ASCII 可打印字符。')
+    let verifiedUser = undefined
+    if (token && input.verify === true) {
+      try {
+        verifiedUser = await gitee.getCurrentUser(token)
+      } catch (err) {
+        throw new Error(err instanceof Error ? `令牌校验失败，原令牌保持不变：${err.message}` : '令牌无效或已过期，原令牌保持不变。')
+      }
+    }
     try {
       if (token) {
         const { status } = await orca.host.call('secrets.protection')
@@ -152,7 +168,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       // Host errors can contain supplied values; never forward a secret-store error.
       throw new Error('无法更新访问令牌，请检查 Orca 插件授权并启用系统钥匙串。')
     }
-    return { hasToken: Boolean(token) }
+    return input.verify === true ? { hasToken: Boolean(token), user: verifiedUser ?? null } : { hasToken: Boolean(token) }
   })
 
   const bind = (panelMethod: string, action: string) => {
@@ -163,6 +179,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   bind('gitee.auth.status', 'auth.status')
   bind('gitee.bridge.info', 'bridge.info')
+  bind('gitee.repos.list', 'repo.list')
   bind('gitee.repo.info', 'repo.info')
   bind('gitee.repo.branch.create', 'branches.create')
   bind('gitee.repo.release.create', 'releases.create')
@@ -171,6 +188,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   bind('gitee.issues.create', 'issues.create')
   bind('gitee.issues.update', 'issues.update')
   bind('gitee.issues.comment.create', 'issues.comments.create')
+  bind('gitee.issues.comment.update', 'issues.comments.update')
+  bind('gitee.issues.comment.delete', 'issues.comments.delete')
+  bind('gitee.issues.labels.set', 'issues.labels.set')
   bind('gitee.pulls.list', 'pulls.list')
   bind('gitee.pulls.detail', 'pulls.detail')
   bind('gitee.pulls.create', 'pulls.create')
@@ -179,7 +199,11 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   bind('gitee.pulls.review', 'pulls.review')
   bind('gitee.pulls.test', 'pulls.test')
   bind('gitee.pulls.comment.create', 'pulls.comments.create')
+  bind('gitee.pulls.comment.update', 'pulls.comments.update')
+  bind('gitee.pulls.comment.delete', 'pulls.comments.delete')
   bind('gitee.pulls.comment.resolve', 'pulls.comments.resolve')
+  bind('gitee.pulls.reviewers', 'pulls.reviewers')
+  bind('gitee.pulls.labels.set', 'pulls.labels.set')
   bind('gitee.workspace.createFromIssue', 'workspace.createFromIssue')
   bind('gitee.workspace.reviewPull', 'workspace.reviewPull')
 
@@ -200,7 +224,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       return dispatchConnectorAction('pulls.create', args as Record<string, unknown>, deps)
     }
     orca.panels.post('gitee.navigate', { view: 'create-pr' })
-    return '已在 Gitee 面板打开“创建 Pull Request”表单。'
+    return '已向打开的 Gitee 面板发送创建请求。如果面板尚未打开，请打开右侧栏 Gitee 面板并选择“创建 Pull Request”。'
   })
 
   orca.commands.register('gitee.issue.create', async (args) => {
@@ -208,7 +232,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       return dispatchConnectorAction('issues.create', args as Record<string, unknown>, deps)
     }
     orca.panels.post('gitee.navigate', { view: 'create-issue' })
-    return '已在 Gitee 面板打开“新建 Issue”表单。'
+    return '已向打开的 Gitee 面板发送创建请求。如果面板尚未打开，请打开右侧栏 Gitee 面板并选择“新建 Issue”。'
   })
 
   orca.commands.register('gitee.auth.status', async () => {
@@ -227,16 +251,21 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     await refreshStatusBar()
   })
 
-  orca.hooks.on('agent.launch.before', (event, next) => {
-    if (!cachedSettings.injectCliPath) return next()
-    const stateDir = activeBridge ? activeBridge.status().stateDir : getDefaultStateDir()
+  orca.hooks.on('agent.launch.before', async (event, next) => {
+    if (!cachedSettings.injectCliPath || !event.workspaceId) return next()
+    const { workspaces } = await orca.host.call('workspace.list')
+    // Terminal hooks can carry the raw worktree ID while workspace.list returns its identity ID.
+    const workspace = workspaces.find(row => row.id === event.workspaceId ||
+      (row.projectId && `${row.projectId}::${row.path}` === event.workspaceId))
+    if (!workspace || !isLocalWorkspace(workspace)) return next()
+    const stateDir = activeBridge?.status().stateDir ?? getDefaultStateDir()
     const binDir = activeBridge ? activeBridge.binDir : getDefaultBinDir(stateDir)
-    if (!existsSync(binDir)) return next()
-    const isWin = process.platform === 'win32'
-    const cliPath = `${binDir}${isWin ? '\\orca-gitee.cmd' : '/orca-gitee'}`
+    const cliPath = join(binDir, process.platform === 'win32' ? 'orca-gitee.cmd' : 'orca-gitee')
+    if (!statSync(cliPath, { throwIfNoEntry: false })?.isFile()) return next()
     return next({
       ...event,
       env: {
+        ...event.env,
         GITEE_CONNECTOR_STATE_DIR: stateDir,
         GITEE_CONNECTOR_BIN_DIR: binDir,
         GITEE_CONNECTOR_CLI: cliPath
@@ -244,20 +273,29 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     })
   })
 
-  const syncBridge = async () => {
-    const settings = await getSettings()
-    if (!shouldAutoStartBridge()) return
-    if (settings.enableBridge && !activeBridge) {
-      try {
+  const syncBridge = () => {
+    bridgeSync = bridgeSync.then(async () => {
+      const settings = await getSettings()
+      if (!shouldPrepareLaunchers()) return
+      const enableBridge = settings.enableBridge && process.env.ORCA_GITEE_DISABLE_BRIDGE !== '1'
+      if (enableBridge && !activeBridge) {
         activeBridge = await startBridge((action, input) => dispatchConnectorAction(action, input, deps))
-      } catch (error) {
-        orca.log(`Gitee bridge start failed: ${error instanceof Error ? error.message : String(error)}`)
+      } else if (!enableBridge && activeBridge) {
+        await closeBridge()
       }
-    } else if (!settings.enableBridge && activeBridge) {
-      await deactivate()
-    }
+    }).catch(error => {
+      orca.log(`Gitee bridge start or stop failed: ${error instanceof Error ? error.message : String(error)}`)
+    })
+    return bridgeSync
   }
 
+  if (shouldPrepareLaunchers()) {
+    try {
+      ensureMcpLauncher()
+    } catch (error) {
+      orca.log(`Gitee MCP launcher setup failed: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
   if (orca.grantedCapabilities.includes('settings:own')) {
     try {
       orca.settings.onDidChange(() => { void syncBridge() })

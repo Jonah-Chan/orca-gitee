@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, hostError, mockHost, mountWorker, test } from 'orca/testing'
@@ -24,7 +24,10 @@ test('matches the opaque focused id and prefers origin, falling back to other Gi
   try {
     assert.deepEqual(await worker.request('gitee.context'), { repository: 'team/origin', hasToken: false })
     git('remote', 'set-url', 'origin', 'https://github.com/team/project.git')
+    git('symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/gh-default')
     assert.equal((await worker.request('gitee.context')).repository, 'team/upstream')
+    const ctxNoRemoteDefault = await worker.request('gitee.workspace.context', { includeRemote: false })
+    assert.equal(ctxNoRemoteDefault.defaultBranch, null, 'non-Gitee origin/HEAD must not leak into Gitee defaultBranch')
     git('remote', 'remove', 'upstream')
     git('remote', 'set-url', 'origin', 'mirrors/project')
     assert.equal((await worker.request('gitee.context')).repository, null)
@@ -84,6 +87,31 @@ test('stores and deletes PAT only in OS encrypted secrets and returns only its p
   await worker.deactivate()
 })
 
+test('verifies replacement PAT before overwriting keyring and preserves existing PAT on failure', async () => {
+  const original = globalThis.fetch
+  const host = mockHost({
+    secrets: { 'gitee.token': 'existing-good-PAT' },
+    results: { 'workspace.readContext': null, 'secrets.protection': { status: 'os-keyring' } }
+  })
+  globalThis.fetch = async (_url, options) => {
+    const auth = (options?.headers as Record<string, string>)?.Authorization
+    if (auth === 'Bearer bad-PAT') return new Response('unauthorized', { status: 401 })
+    return Response.json({ id: 9, login: 'jonah', name: 'Jonah' })
+  }
+  const worker = await mountWorker(main, { host })
+  try {
+    await assert.rejects(() => worker.request('gitee.token', { token: 'bad-PAT', verify: true }), /原令牌保持不变/)
+    assert.deepEqual(host.data().secrets, { 'gitee.token': 'existing-good-PAT' })
+    const ok = await worker.request('gitee.token', { token: 'new-good-PAT', verify: true })
+    assert.equal(ok.hasToken, true)
+    assert.equal(ok.user?.login, 'jonah')
+    assert.deepEqual(host.data().secrets, { 'gitee.token': 'new-good-PAT' })
+  } finally {
+    globalThis.fetch = original
+    await worker.deactivate()
+  }
+})
+
 test('translates secret failures without returning the secret or raw host error', async () => {
   const host = mockHost({ secrets: { 'gitee.token': 'existing' }, results: {
     'secrets.protection': { status: 'unavailable' },
@@ -133,18 +161,30 @@ test('exposes palette commands, status bar updates, agent PATH hook and workspac
   git('remote', 'add', 'origin', 'git@gitee.com:team/app.git')
   git('commit', '--allow-empty', '-m', 'feat: add connector')
 
+  const cliStub = join(binDir, process.platform === 'win32' ? 'orca-gitee.cmd' : 'orca-gitee')
+  writeFileSync(cliStub, '#!/bin/sh\n')
+  const createdWorkspaces: Record<string, unknown>[] = []
+  let seenCheckRunUrl = ''
+
   globalThis.fetch = async (url, options) => {
     const u = String(url)
     if (u.endsWith('/user')) return Response.json({ id: 1, login: 'jonah', name: 'Jonah' })
     if (u.endsWith('/repos/team/app')) return Response.json({ full_name: 'team/app', default_branch: 'master', private: false })
+    if (u.includes('/check-runs')) {
+      seenCheckRunUrl = u
+      return new Response('forbidden', { status: 403 })
+    }
+    if (u.includes('/pulls/21') && !u.includes('/files') && !u.includes('/commits') && !u.includes('/comments') && !u.includes('/issues')) {
+      return Response.json({ id: 88021, number: 21, title: 'feat: add connector', state: 'open', user: { login: 'jonah' }, head: { ref: 'feat/connector', sha: '111', repo: { full_name: 'team/app' } }, base: { ref: 'master', sha: '222', repo: { full_name: 'team/app' } } })
+    }
     if (u.includes('/pulls') && options?.method === 'POST') {
-      return Response.json({ number: 21, title: 'feat: add connector', state: 'open', user: { login: 'jonah' }, head: { ref: 'feat/connector', sha: '111' }, base: { ref: 'master', sha: '222' } })
+      return Response.json({ id: 88021, number: 21, title: 'feat: add connector', state: 'open', user: { login: 'jonah' }, head: { ref: 'feat/connector', sha: '111', repo: { full_name: 'team/app' } }, base: { ref: 'master', sha: '222', repo: { full_name: 'team/app' } } })
     }
     if (u.includes('/pulls')) {
-      return Response.json([{ number: 21, title: 'feat: add connector', state: 'open', user: { login: 'jonah' }, head: { ref: 'feat/connector', sha: '111' }, base: { ref: 'master', sha: '222' } }])
+      return Response.json([{ id: 88021, number: 21, title: 'feat: add connector', state: 'open', user: { login: 'jonah' }, head: { ref: 'feat/connector', sha: '111', repo: { full_name: 'team/app' } }, base: { ref: 'master', sha: '222', repo: { full_name: 'team/app' } } }])
     }
     if (u.includes('/issues/I99')) {
-      return Response.json({ number: 'I99', title: 'Fix bug', body: 'Details', state: 'open', user: { login: 'jonah' } })
+      return Response.json({ number: 'I99', title: 'Fix bug', body: 'UNTRUSTED_INJECTION_BODY', state: 'open', user: { login: 'jonah' } })
     }
     return Response.json([])
   }
@@ -155,7 +195,11 @@ test('exposes palette commands, status bar updates, agent PATH hook and workspac
     results: {
       'workspace.readContext': context,
       'workspace.list': { workspaces: [{ id: context.workspaceId, kind: 'worktree', name: 'app', projectId: 'git:gitee.com/team/app', path, branch: 'feat/connector', hostId: 'local' }], truncated: false },
-      'workspace.create': (params: Record<string, unknown>) => ({ workspaceId: `ws:${params.name}`, terminalId: 'term_1' }),
+      'project.list': { projects: [{ id: 'git:gitee.com/team/app', name: 'app', kind: 'git', hostId: 'local', path }], truncated: false },
+      'workspace.create': (params: Record<string, unknown>) => {
+        createdWorkspaces.push(params)
+        return { workspaceId: `ws:${params.name}`, terminalId: 'term_1' }
+      },
       'statusBar.update': { ok: true }
     }
   })
@@ -166,6 +210,10 @@ test('exposes palette commands, status bar updates, agent PATH hook and workspac
     assert.equal(rich.currentBranch, 'feat/connector')
     assert.equal(rich.headSubject, 'feat: add connector')
     assert.equal(rich.currentBranchPr?.prNumber, 21)
+
+    const prDetail = await worker.request('gitee.pulls.detail', { repository: 'team/app', number: 21 })
+    assert.match(seenCheckRunUrl, /pull_request_id=88021/)
+    assert.ok(prDetail.sectionErrors?.checks, 'expected sectionErrors.checks when check-runs returns 403')
 
     await worker.emit('workspace.changed', { context })
     assert.ok(host.callsOf('statusBar.update').length >= 1)
@@ -185,12 +233,15 @@ test('exposes palette commands, status bar updates, agent PATH hook and workspac
     const wsCreated = await worker.request('gitee.workspace.createFromIssue', { repository: 'team/app', number: 'I99', launchAgent: true })
     assert.match(wsCreated.workspaceId, /gitee-issue-i99/)
     assert.equal(wsCreated.terminalId, 'term_1')
+    assert.equal(String(createdWorkspaces[0].prompt).includes('UNTRUSTED_INJECTION_BODY'), false, 'prompt must never embed untrusted remote issue body')
+    assert.ok(host.data().storage[`workspace.link.${wsCreated.workspaceId}`], 'workspace link should be persisted in storage')
 
     const hookDecision = await worker.hooks.fire('agent.launch.before', {
-      agent: 'claude', workspaceId: context.workspaceId, workspaceKind: 'worktree', command: 'claude', env: { PATH: '/usr/bin' }
+      agent: 'claude', workspaceId: context.workspaceId, workspaceKind: 'worktree', command: 'claude', env: { PRIOR_PLUGIN_VAR: 'keep-me' }
     })
     assert.equal(hookDecision.kind, 'continue')
-    assert.equal(hookDecision.event.env.GITEE_CONNECTOR_BIN_DIR, binDir, `logs=${JSON.stringify(worker.logs)} env=${JSON.stringify(hookDecision.event.env)}`)
+    assert.equal(hookDecision.event.env.PRIOR_PLUGIN_VAR, 'keep-me', 'hook must preserve prior plugin env entries')
+    assert.equal(hookDecision.event.env.GITEE_CONNECTOR_BIN_DIR, binDir)
     assert.ok(hookDecision.event.env.GITEE_CONNECTOR_CLI.startsWith(binDir), 'GITEE_CONNECTOR_CLI should point inside binDir')
     assert.deepEqual(worker.refusals, [])
   } finally {

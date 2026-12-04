@@ -1,11 +1,12 @@
-import { randomBytes, timingSafeEqual } from 'node:crypto'
-import { chmodSync, existsSync, mkdirSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
+import { chmodSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
-import { homedir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { BridgeStatus } from './protocol'
 import { MCP_TOOL_COUNT } from './service'
+import { atomicWriteFile, writeCliShim, writeMcpLauncher } from './core/shim.mjs'
 
 const MAX_BODY_BYTES = 1024 * 1024
 
@@ -27,9 +28,8 @@ export function getPluginRootDir(): string {
   return resolve(dirname(fileURLToPath(import.meta.url)), '..')
 }
 
-export function shouldAutoStartBridge(): boolean {
+export function shouldPrepareLaunchers(): boolean {
   if (process.env.ORCA_GITEE_STATE_DIR) return true
-  if (process.env.ORCA_GITEE_DISABLE_BRIDGE === '1') return false
   if (process.env.NODE_TEST_CONTEXT) return false
   const argv = [...process.execArgv, ...process.argv].join(' ')
   if (/\b--test\b|\.test\.[cm]?[jt]sx?|\bplugin\b.*\b(check|test|shot)\b/.test(argv)) return false
@@ -80,26 +80,8 @@ export type BridgeHandle = {
   close: () => Promise<void>
 }
 
-function writeLaunchers(stateDir: string, binDir: string, pluginRoot: string): { cliPath: string; mcpLauncherPath: string } {
-  const mcpTarget = join(pluginRoot, 'bin', 'orca-gitee-mcp.mjs')
-  const cliTarget = join(pluginRoot, 'bin', 'orca-gitee.mjs')
-  const mcpLauncherPath = join(stateDir, 'mcp-launcher.mjs')
-  const mcpLauncherCode = [
-    "import { pathToFileURL } from 'node:url'",
-    `await import(pathToFileURL(${JSON.stringify(mcpTarget)}).href)`
-  ].join('\n') + '\n'
-  writeFileSync(mcpLauncherPath, mcpLauncherCode, { mode: 0o600 })
-
-  mkdirSync(binDir, { recursive: true, mode: 0o700 })
-  const isWin = process.platform === 'win32'
-  const cliPath = join(binDir, isWin ? 'orca-gitee.cmd' : 'orca-gitee')
-  if (isWin) {
-    writeFileSync(cliPath, `@echo off\r\nnode "${cliTarget}" %*\r\n`)
-  } else {
-    writeFileSync(cliPath, `#!/bin/sh\nexec node ${JSON.stringify(cliTarget)} "$@"\n`, { mode: 0o755 })
-    chmodSync(cliPath, 0o755)
-  }
-  return { cliPath, mcpLauncherPath }
+export function ensureMcpLauncher(stateDir = getDefaultStateDir(), pluginRoot = getPluginRootDir()): string {
+  return writeMcpLauncher(stateDir, join(pluginRoot, 'bin', 'orca-gitee-mcp.mjs'))
 }
 
 export async function startBridge(
@@ -112,17 +94,21 @@ export async function startBridge(
   mkdirSync(stateDir, { recursive: true, mode: 0o700 })
   if (process.platform !== 'win32') chmodSync(stateDir, 0o700)
 
-  const { cliPath, mcpLauncherPath } = writeLaunchers(stateDir, binDir, pluginRoot)
-  const socketPath = process.platform === 'win32'
-    ? `\\\\.\\pipe\\orca-gitee-${process.pid}`
-    : join(stateDir, 'bridge.sock')
+  const mcpLauncherPath = ensureMcpLauncher(stateDir, pluginRoot)
+  const cliPath = writeCliShim(binDir, join(pluginRoot, 'bin', 'orca-gitee.mjs'))
+  const instanceId = randomBytes(12).toString('hex')
+  const isWin = process.platform === 'win32'
+  let socketDir: string | undefined
+  let socketPath = isWin ? `\\\\.\\pipe\\orca-gitee-${process.pid}-${instanceId}` : join(stateDir, `b-${instanceId}.sock`)
+  if (!isWin && Buffer.byteLength(socketPath) > 90) {
+    const suffix = 'og-' + createHash('sha256').update(stateDir).update(instanceId).digest('hex').slice(0, 12)
+    socketDir = join(tmpdir(), suffix)
+    if (Buffer.byteLength(join(socketDir, 'b.sock')) > 90) socketDir = join('/tmp', suffix)
+    mkdirSync(socketDir, { mode: 0o700 })
+    socketPath = join(socketDir, 'b.sock')
+  }
   const metaPath = join(stateDir, 'bridge.json')
   const bridgeToken = randomBytes(32).toString('hex')
-
-  if (process.platform !== 'win32' && existsSync(socketPath)) {
-    try { unlinkSync(socketPath) } catch {}
-  }
-
   let active = false
   const server: Server = createServer(async (req, res) => {
     try {
@@ -157,39 +143,45 @@ export async function startBridge(
     }
   })
 
-  await new Promise<void>((resolveListen, rejectListen) => {
-    server.once('error', rejectListen)
-    server.listen(socketPath, () => {
-      server.off('error', rejectListen)
-      resolveListen()
-    })
-  })
-  if (process.platform !== 'win32') {
-    try { chmodSync(socketPath, 0o600) } catch {}
+  const closeServer = async () => {
+    if (server.listening) {
+      await new Promise<void>(resolveClose => {
+        server.close(() => resolveClose())
+        server.closeAllConnections()
+      })
+    }
+    if (!isWin) rmSync(socketPath, { force: true })
+    if (socketDir) rmSync(socketDir, { recursive: true, force: true })
   }
-  active = true
-
-  writeFileSync(metaPath, JSON.stringify({
-    version: 1,
-    pid: process.pid,
-    socketPath,
-    token: bridgeToken,
-    pluginRoot,
-    cliPath,
-    mcpLauncherPath,
-    startedAt: Date.now()
-  }, null, 2), { mode: 0o600 })
+  try {
+    await new Promise<void>((resolveListen, rejectListen) => {
+      server.once('error', rejectListen)
+      server.listen(socketPath, () => {
+        server.off('error', rejectListen)
+        resolveListen()
+      })
+    })
+    if (!isWin) chmodSync(socketPath, 0o600)
+    atomicWriteFile(metaPath, JSON.stringify({
+      version: 1, instanceId, pid: process.pid, socketPath, token: bridgeToken,
+      pluginRoot, cliPath, mcpLauncherPath, startedAt: Date.now()
+    }, null, 2))
+    active = true
+  } catch (error) {
+    await closeServer()
+    throw error
+  }
 
   return {
     binDir,
     status: () => ({ active, stateDir, socketPath, cliPath, mcpLauncherPath, toolCount: MCP_TOOL_COUNT }),
     close: async () => {
       active = false
-      await new Promise<void>(resolveClose => server.close(() => resolveClose()))
-      try { rmSync(metaPath, { force: true }) } catch {}
-      if (process.platform !== 'win32') {
-        try { rmSync(socketPath, { force: true }) } catch {}
-      }
+      await closeServer()
+      try {
+        const meta = JSON.parse(readFileSync(metaPath, 'utf8'))
+        if (meta.pid === process.pid && meta.instanceId === instanceId) rmSync(metaPath, { force: true })
+      } catch {}
     }
   }
 }

@@ -1,6 +1,7 @@
 import {
-  API_ORIGIN, cleanText, encodeSeg, giteeRequest, hasNextPage, loginOf, mapLabels,
-  normalizePage, requirePositiveInt, requirePrNumber, requireRef, requireRepository, requireToken, STATES
+  API_ORIGIN, cleanText, createCancelledError, encodeSeg, giteeRequest, hasNextPage, loginOf, mapLabels,
+  normalizePage, parsePrCreateHead, parsePrFilterHead, requireOptionalBoolean,
+  requirePathSegment, requirePositiveInt, requirePrNumber, requireRef, requireRepository, requireToken, STATES
 } from './http.mjs'
 
 function mapPrSummary(row, repository) {
@@ -10,6 +11,7 @@ function mapPrSummary(row, repository) {
     throw new Error('Gitee 返回的条目格式无效。')
   }
   return {
+    id: typeof row.id === 'number' && Number.isSafeInteger(row.id) && row.id > 0 ? row.id : null,
     number: String(row.number),
     prNumber: row.number,
     title: row.title,
@@ -20,8 +22,10 @@ function mapPrSummary(row, repository) {
     author: loginOf(row.user),
     headRef: cleanText(row.head?.ref),
     headSha: cleanText(row.head?.sha),
+    headRepo: cleanText(row.head?.repo?.full_name) || null,
     baseRef: cleanText(row.base?.ref),
     baseSha: cleanText(row.base?.sha),
+    baseRepo: cleanText(row.base?.repo?.full_name) || null,
     labels: mapLabels(row.labels),
     assignees: Array.isArray(row.assignees)
       ? row.assignees.map(a => ({ login: loginOf(a, ''), accept: Boolean(a?.accept) })).filter(a => a.login)
@@ -55,13 +59,18 @@ function mapPrComment(row) {
   if (!row || typeof row !== 'object' || typeof row.id !== 'number') {
     throw new Error('Gitee 返回的评论格式无效。')
   }
+  const pos = typeof row.position === 'number' && Number.isSafeInteger(row.position)
+    ? row.position
+    : typeof row.position === 'string' && /^\d+$/.test(row.position.trim())
+      ? Number(row.position.trim())
+      : null
   return {
     id: row.id,
     body: cleanText(row.body),
     author: loginOf(row.user),
     commentType: cleanText(row.comment_type, row.path ? 'diff_comment' : 'pr_comment'),
     path: cleanText(row.path) || null,
-    position: typeof row.position === 'number' ? row.position : null,
+    position: pos,
     commitId: cleanText(row.commit_id) || null,
     resolved: typeof row.resolved === 'boolean' ? row.resolved : null,
     createdAt: cleanText(row.created_at),
@@ -75,17 +84,20 @@ export async function listPulls(input, token = null) {
   const state = input.state ?? 'open'
   if (!STATES.pulls.includes(state)) throw new Error('筛选状态无效，请重新选择。')
   const { page, perPage } = normalizePage(input.page ?? 1, input.perPage ?? 20)
+  const head = parsePrFilterHead(input.head)
+  const base = input.base ? requireRef(input.base, 'PR base 筛选条件') : undefined
   const { data, response } = await giteeRequest({
     path: `/repos/${owner}/${repo}/pulls`,
     query: {
       state,
       page,
       per_page: perPage,
-      head: input.head,
-      base: input.base,
+      head,
+      base,
       author: input.author,
       assignee: input.assignee,
       tester: input.tester,
+      milestone_number: input.milestoneNumber,
       labels: Array.isArray(input.labels) ? input.labels.join(',') : input.labels,
       sort: input.sort,
       direction: input.direction
@@ -109,10 +121,13 @@ export async function createPull(input, token) {
   const { repository, owner, repo } = requireRepository(input?.repository)
   const title = typeof input?.title === 'string' ? input.title.trim() : ''
   if (!title) throw new Error('Pull Request 标题不能为空。')
-  const head = requireRef(input?.head, '源分支（head）')
+  const parsedHead = parsePrCreateHead(input?.head)
   const base = requireRef(input?.base, '目标分支（base）')
-  if (head === base) throw new Error('源分支与目标分支不能相同。')
-  const payload = { title, head, base }
+  const sameRepo = !parsedHead.headRepo || parsedHead.headRepo.toLowerCase() === repository.toLowerCase()
+  if (sameRepo && parsedHead.branch === base) {
+    throw new Error('同仓库下源分支与目标分支不能相同。')
+  }
+  const payload = { title, head: parsedHead.raw, base }
   if (typeof input.body === 'string') payload.body = input.body
   if (typeof input.issue === 'string' && input.issue.trim()) payload.issue = input.issue.trim()
   if (Array.isArray(input.labels) && input.labels.length) payload.labels = input.labels.join(',')
@@ -124,10 +139,14 @@ export async function createPull(input, token) {
   if (input.milestoneNumber !== undefined && input.milestoneNumber !== null && input.milestoneNumber !== '') {
     payload.milestone_number = requirePositiveInt(input.milestoneNumber, '里程碑编号')
   }
-  if (typeof input.draft === 'boolean') payload.draft = input.draft
-  if (typeof input.pruneSourceBranch === 'boolean') payload.prune_source_branch = input.pruneSourceBranch
-  if (typeof input.closeRelatedIssue === 'boolean') payload.close_related_issue = input.closeRelatedIssue
-  if (typeof input.squash === 'boolean') payload.squash = input.squash
+  const draft = requireOptionalBoolean(input.draft, 'draft')
+  const prune = requireOptionalBoolean(input.pruneSourceBranch, 'pruneSourceBranch')
+  const closeIssue = requireOptionalBoolean(input.closeRelatedIssue, 'closeRelatedIssue')
+  const squash = requireOptionalBoolean(input.squash, 'squash')
+  if (draft !== undefined) payload.draft = draft
+  if (prune !== undefined) payload.prune_source_branch = prune
+  if (closeIssue !== undefined) payload.close_related_issue = closeIssue
+  if (squash !== undefined) payload.squash = squash
   const { data } = await giteeRequest({ method: 'POST', path: `/repos/${owner}/${repo}/pulls`, body: payload, token: tok })
   return { repository, pull: mapPrDetail(data, repository) }
 }
@@ -145,11 +164,22 @@ export async function updatePull(input, token) {
     }
     payload.state = input.state
   }
-  if (typeof input.draft === 'boolean') payload.draft = input.draft
-  if (typeof input.closeRelatedIssue === 'boolean') payload.close_related_issue = input.closeRelatedIssue
-  if (typeof input.squash === 'boolean') payload.squash = input.squash
-  if (Array.isArray(input.labels)) payload.labels = input.labels.join(',')
-  else if (typeof input.labels === 'string') payload.labels = input.labels.trim()
+  const draft = requireOptionalBoolean(input.draft, 'draft')
+  const closeIssue = requireOptionalBoolean(input.closeRelatedIssue, 'closeRelatedIssue')
+  const squash = requireOptionalBoolean(input.squash, 'squash')
+  if (draft !== undefined) payload.draft = draft
+  if (closeIssue !== undefined) payload.close_related_issue = closeIssue
+  if (squash !== undefined) payload.squash = squash
+  const clearLabels = requireOptionalBoolean(input.clearLabels, 'clearLabels')
+  if (Array.isArray(input.labels) || typeof input.labels === 'string') {
+    const normalized = (Array.isArray(input.labels) ? input.labels : input.labels.split(','))
+      .map(v => typeof v === 'string' ? v.trim() : '')
+      .filter(Boolean)
+    if (!normalized.length && clearLabels !== true) {
+      throw new Error('清空 PR 标签需要显式确认（clearLabels: true），防止普通编辑误清空标签。')
+    }
+    payload.labels = normalized.join(',')
+  }
   if (input.milestoneNumber !== undefined && input.milestoneNumber !== null && input.milestoneNumber !== '') {
     payload.milestone_number = requirePositiveInt(input.milestoneNumber, '里程碑编号')
   }
@@ -166,8 +196,10 @@ export async function mergePull(input, token) {
     throw new Error('合并方式无效，仅支持 merge、squash 或 rebase。')
   }
   const payload = { merge_method: mergeMethod }
-  if (typeof input.pruneSourceBranch === 'boolean') payload.prune_source_branch = input.pruneSourceBranch
-  if (typeof input.closeRelatedIssue === 'boolean') payload.close_related_issue = input.closeRelatedIssue
+  const prune = requireOptionalBoolean(input?.pruneSourceBranch, 'pruneSourceBranch')
+  const closeIssue = requireOptionalBoolean(input?.closeRelatedIssue, 'closeRelatedIssue')
+  if (prune !== undefined) payload.prune_source_branch = prune
+  if (closeIssue !== undefined) payload.close_related_issue = closeIssue
   if (typeof input.title === 'string' && input.title.trim()) payload.title = input.title.trim()
   if (typeof input.description === 'string' && input.description.trim()) payload.description = input.description.trim()
   const { data } = await giteeRequest({
@@ -176,12 +208,13 @@ export async function mergePull(input, token) {
     body: payload,
     token: tok
   })
+  const merged = data && typeof data === 'object' && 'merged' in data ? data.merged === true : true
   return {
     repository,
     number,
-    merged: data?.merged !== false,
+    merged,
     sha: cleanText(data?.sha),
-    message: cleanText(data?.message, 'Pull Request 已合并。')
+    message: cleanText(data?.message, merged ? 'Pull Request 已合并。' : 'Pull Request 未完成合并。')
   }
 }
 
@@ -189,38 +222,46 @@ export async function reviewPull(input, token) {
   const tok = requireToken(token, '审查 Pull Request')
   const { repository, owner, repo } = requireRepository(input?.repository)
   const number = requirePrNumber(input?.number)
+  const force = requireOptionalBoolean(input?.force, 'force') ?? false
   await giteeRequest({
     method: 'POST',
     path: `/repos/${owner}/${repo}/pulls/${number}/review`,
-    body: { force: Boolean(input?.force) },
+    body: { force },
     token: tok,
     expectEmpty: true
   })
-  return { repository, number, reviewed: true }
+  return { repository, number, reviewed: true, force }
 }
 
 export async function testPull(input, token) {
   const tok = requireToken(token, '测试通过 Pull Request')
   const { repository, owner, repo } = requireRepository(input?.repository)
   const number = requirePrNumber(input?.number)
+  const force = requireOptionalBoolean(input?.force, 'force') ?? false
   await giteeRequest({
     method: 'POST',
     path: `/repos/${owner}/${repo}/pulls/${number}/test`,
-    body: { force: Boolean(input?.force) },
+    body: { force },
     token: tok,
     expectEmpty: true
   })
-  return { repository, number, tested: true }
+  return { repository, number, tested: true, force }
 }
 
 export async function managePullReviewers(input, token) {
   const tok = requireToken(token, '管理 PR 审查/测试人员')
   const { repository, owner, repo } = requireRepository(input?.repository)
   const number = requirePrNumber(input?.number)
-  const role = input?.role === 'testers' ? 'testers' : 'assignees'
-  const action = input?.action === 'remove' ? 'remove' : 'add'
+  const role = input?.role
+  if (role !== 'assignees' && role !== 'testers') {
+    throw new Error('人员角色无效，仅支持 assignees 或 testers。')
+  }
+  const action = input?.action
+  if (action !== 'add' && action !== 'remove') {
+    throw new Error('人员操作类型无效，仅支持 add 或 remove。')
+  }
   const users = Array.isArray(input?.users)
-    ? input.users.map(u => String(u).trim()).filter(Boolean)
+    ? input.users.map(u => typeof u === 'string' ? u.trim() : '').filter(Boolean)
     : typeof input?.users === 'string'
       ? input.users.split(',').map(u => u.trim()).filter(Boolean)
       : []
@@ -279,8 +320,13 @@ export async function listPullFiles(input, token = null) {
 export async function listPullIssues(input, token = null) {
   const { repository, owner, repo } = requireRepository(input?.repository)
   const number = requirePrNumber(input?.number)
-  const { data } = await giteeRequest({ path: `/repos/${owner}/${repo}/pulls/${number}/issues`, token })
-  if (!Array.isArray(data)) return { repository, number, items: [] }
+  const { page, perPage } = normalizePage(input?.page ?? 1, input?.perPage ?? 30)
+  const { data, response } = await giteeRequest({
+    path: `/repos/${owner}/${repo}/pulls/${number}/issues`,
+    query: { page, per_page: perPage },
+    token
+  })
+  if (!Array.isArray(data)) return { repository, number, items: [], hasNext: false }
   const items = data.flatMap(row => {
     if (!row || typeof row !== 'object' || typeof row.number !== 'string') return []
     return [{
@@ -290,7 +336,7 @@ export async function listPullIssues(input, token = null) {
       url: `${API_ORIGIN}/${repository}/issues/${row.number}`
     }]
   })
-  return { repository, number, items }
+  return { repository, number, items, hasNext: hasNextPage(response, page, items.length, perPage) }
 }
 
 export async function listPullComments(input, token = null) {
@@ -319,10 +365,17 @@ export async function createPullComment(input, token) {
   const number = requirePrNumber(input?.number)
   const body = typeof input?.body === 'string' ? input.body.trim() : ''
   if (!body) throw new Error('评论内容不能为空。')
+  const hasCommit = typeof input.commitId === 'string' && input.commitId.trim().length > 0
+  const hasPath = typeof input.path === 'string' && input.path.trim().length > 0
+  const hasPosition = input.position !== undefined && input.position !== null && input.position !== ''
+  const anchorCount = Number(hasCommit) + Number(hasPath) + Number(hasPosition)
+  if (anchorCount > 0 && anchorCount < 3) {
+    throw new Error('代码行级评论必须同时提供 commitId、path 和 position 三个参数，普通评论请全部留空。')
+  }
   const payload = { body }
-  if (typeof input.commitId === 'string' && input.commitId.trim()) payload.commit_id = input.commitId.trim()
-  if (typeof input.path === 'string' && input.path.trim()) payload.path = input.path.trim()
-  if (input.position !== undefined && input.position !== null && input.position !== '') {
+  if (anchorCount === 3) {
+    payload.commit_id = requireRef(input.commitId, 'commitId')
+    payload.path = input.path.trim()
     payload.position = requirePositiveInt(input.position, '代码行位置')
   }
   const { data } = await giteeRequest({
@@ -376,25 +429,46 @@ export async function resolvePullComment(input, token) {
   return { repository, commentId: id, resolved }
 }
 
-export async function setPullLabels(input, token) {
+export async function setPullLabels(input, token, opts) {
+  const signal = opts?.signal
+  if (signal?.aborted) throw createCancelledError()
   const tok = requireToken(token, '更新 PR 标签')
   const { repository, owner, repo } = requireRepository(input?.repository)
   const number = requirePrNumber(input?.number)
-  const mode = input?.mode || 'replace'
-  const labels = Array.isArray(input?.labels)
-    ? input.labels.map(v => String(v).trim()).filter(Boolean)
-    : []
+  const mode = input?.mode
+  if (mode !== 'add' && mode !== 'replace' && mode !== 'remove') {
+    throw new Error('标签操作模式无效，仅支持 add、replace 或 remove。')
+  }
+  if (!Array.isArray(input?.labels)) {
+    throw new Error('labels 参数必须为标签名称数组。')
+  }
+  const labels = input.labels.map(v => typeof v === 'string' ? v.trim() : '').filter(Boolean)
+  if ((mode === 'add' || mode === 'remove') && !labels.length) {
+    throw new Error(mode === 'remove' ? '请指定要移除的标签名称。' : '请指定至少一个要添加的标签。')
+  }
+  if (mode === 'replace' && !labels.length && input.clearAll !== true) {
+    throw new Error('清空全部标签需要显式确认（clearAll: true），防止误清空。')
+  }
   if (mode === 'remove') {
-    if (!labels.length) throw new Error('请指定要移除的标签名称。')
-    for (const name of labels) {
-      await giteeRequest({
-        method: 'DELETE',
-        path: `/repos/${owner}/${repo}/pulls/${number}/labels/${encodeSeg(name)}`,
-        token: tok,
-        expectEmpty: true
-      })
+    const validated = labels.map(name => requirePathSegment(name, '标签名称'))
+    const removed = []
+    const failed = []
+    for (const name of validated) {
+      if (signal?.aborted) throw createCancelledError()
+      try {
+        await giteeRequest({
+          method: 'DELETE',
+          path: `/repos/${owner}/${repo}/pulls/${number}/labels/${encodeSeg(name)}`,
+          token: tok,
+          expectEmpty: true
+        })
+        removed.push(name)
+      } catch (err) {
+        failed.push({ name, error: err instanceof Error ? err.message : String(err) })
+      }
     }
-    return { repository, number, labels, mode }
+    if (failed.length && !removed.length) throw new Error(failed[0].error)
+    return { repository, number, labels: removed, removed, failed, mode }
   }
   const method = mode === 'add' ? 'POST' : 'PUT'
   const { data } = await giteeRequest({

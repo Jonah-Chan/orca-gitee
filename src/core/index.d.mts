@@ -16,7 +16,7 @@ export type MilestoneItem = {
 export type CollaboratorItem = { login: string; name: string; admin: boolean; push: boolean }
 export type CommitItem = { sha: string; message: string; author: string; date: string; url?: string }
 export type DiffFileItem = {
-  filename: string; status: string; additions: number; deletions: number; patch: string
+  filename: string; status: string; additions: number; deletions: number; patch: string; truncated?: boolean
 }
 export type CheckRunItem = {
   id: number; name: string; status: string; conclusion: string | null
@@ -41,9 +41,9 @@ export type IssueDetail = IssueSummary & {
 }
 export type PrReviewer = { login: string; accept: boolean }
 export type PrSummary = {
-  number: string; prNumber: number; title: string; state: string; draft: boolean
-  mergeable: boolean | null; merged: boolean; author: string; headRef: string; headSha: string
-  baseRef: string; baseSha: string; labels: Label[]; assignees: PrReviewer[]; testers: PrReviewer[]
+  id: number | null; number: string; prNumber: number; title: string; state: string; draft: boolean
+  mergeable: boolean | null; merged: boolean; author: string; headRef: string; headSha: string; headRepo: string | null
+  baseRef: string; baseSha: string; baseRepo: string | null; labels: Label[]; assignees: PrReviewer[]; testers: PrReviewer[]
   createdAt: string; updatedAt: string; url: string
 }
 export type PrDetail = PrSummary & {
@@ -64,22 +64,29 @@ export declare function requireRepository(value: string): { repository: string; 
 export declare function requireIssueNumber(value: string): string
 export declare function requirePrNumber(value: number | string): number
 export declare function requireRef(value: string, label?: string): string
-export declare function detectLocalGitContext(cwd: string): Promise<LocalGitContext>
+export declare function detectLocalGitContext(cwd: string, opts?: { signal?: AbortSignal }): Promise<LocalGitContext>
 
 export declare function getCurrentUser(token: string | null): Promise<GiteeUser>
-export declare function getRepository(repo: string, token?: string | null): Promise<RepoDetail>
+export declare function getRepository(repo: string, token?: string | null, opts?: { signal?: AbortSignal }): Promise<RepoDetail>
 export declare function listUserRepositories(input?: Record<string, unknown>, token?: string | null): Promise<{ items: RepoSummary[]; hasNext: boolean }>
 export declare function listBranches(repo: string, input?: Record<string, unknown>, token?: string | null): Promise<{ repository: string; items: BranchItem[]; hasNext: boolean }>
-export declare function createBranch(input: { repository: string; branchName: string; refs?: string }, token: string | null): Promise<BranchItem & { repository: string }>
+export declare function createBranch(input: { repository: string; branchName: string; refs?: string }, token: string | null, opts?: { signal?: AbortSignal }): Promise<BranchItem & { repository: string }>
 export declare function listLabels(repo: string, token?: string | null): Promise<{ repository: string; items: Label[] }>
 export declare function listMilestones(repo: string, input?: Record<string, unknown>, token?: string | null): Promise<{ repository: string; items: MilestoneItem[]; hasNext: boolean }>
 export declare function listCollaborators(repo: string, input?: Record<string, unknown>, token?: string | null): Promise<{ repository: string; items: CollaboratorItem[]; hasNext: boolean }>
 export declare function listCommits(input: { repository: string; sha?: string; path?: string; author?: string; page?: number; perPage?: number }, token?: string | null): Promise<{ repository: string; items: CommitItem[]; hasNext: boolean }>
-export declare function compareRefs(input: { repository: string; base: string; head: string }, token?: string | null): Promise<{ repository: string; base: string; head: string; commits: CommitItem[]; files: DiffFileItem[] }>
+export declare function parsePrCreateHead(value: string): { raw: string; headRepo: string | null; branch: string }
+export declare function parsePrFilterHead(value?: string | null): string | undefined
+export declare function requireOptionalBoolean(value: unknown, label: string): boolean | undefined
+export declare function requirePathSegment(value: string, label?: string): string
+export declare function createCancelledError(): Error & { cancelled: true; bridgeUnavailable: false }
+export declare function apiRequest(input: { method?: string; path: string; query?: Record<string, unknown>; body?: unknown }, token?: string | null, opts?: { signal?: AbortSignal }): Promise<{ status: number; data: unknown }>
+export declare function getCommit(input: { repository: string; sha: string }, token?: string | null): Promise<{ repository: string; commit: CommitItem & { stats: { additions: number; deletions: number; total: number } | null; files: DiffFileItem[]; url: string } }>
+export declare function compareRefs(input: { repository: string; base: string; head: string }, token?: string | null): Promise<{ repository: string; base: string; head: string; truncated: boolean; commits: CommitItem[]; files: DiffFileItem[] }>
 export declare function getFileContent(input: { repository: string; path?: string; ref?: string }, token?: string | null): Promise<Record<string, unknown>>
 export declare function listCheckRuns(input: { repository: string; ref: string; pullRequestId?: number; checkName?: string; status?: string; filter?: string; page?: number; perPage?: number }, token?: string | null): Promise<{ repository: string; ref: string; totalCount: number; items: CheckRunItem[] }>
 export declare function listReleases(input: { repository: string; page?: number; perPage?: number; direction?: string }, token?: string | null): Promise<{ repository: string; items: ReleaseItem[]; hasNext: boolean }>
-export declare function createRelease(input: { repository: string; tagName: string; name?: string; body?: string; prerelease?: boolean; targetCommitish?: string }, token: string | null): Promise<{ repository: string; release: ReleaseItem }>
+export declare function createRelease(input: { repository: string; tagName: string; name?: string; body?: string; prerelease?: boolean; targetCommitish?: string }, token: string | null, opts?: { signal?: AbortSignal }): Promise<{ repository: string; release: ReleaseItem }>
 export declare function searchIssues(input: { q: string; repository?: string; state?: string; label?: string; author?: string; assignee?: string; sort?: string; order?: string; page?: number; perPage?: number }, token?: string | null): Promise<{ items: Array<{ repository: string; number: string; title: string; state: string; author: string; labels: Label[]; updatedAt: string; url: string }>; hasNext: boolean }>
 export declare function searchRepositories(input: { q: string; owner?: string; sort?: string; order?: string; page?: number; perPage?: number }, token?: string | null): Promise<{ items: RepoSummary[]; hasNext: boolean }>
 
@@ -87,28 +94,28 @@ export declare function listItems(input: { repository: string; kind: 'issues' | 
 export declare function listIssues(input: { repository: string; state?: string; page?: number; perPage?: number; labels?: string | string[]; assignee?: string; creator?: string; milestone?: string; sort?: string; direction?: string; q?: string }, token?: string | null): Promise<{ repository: string; items: IssueSummary[]; hasNext: boolean }>
 export declare function getIssue(input: { repository: string; number: string }, token?: string | null): Promise<{ repository: string; issue: IssueDetail }>
 export declare function createIssue(input: { repository: string; title: string; body?: string; issueType?: string; assignee?: string; labels?: string | string[]; milestone?: number | string; branch?: string }, token: string | null): Promise<{ repository: string; issue: IssueDetail }>
-export declare function updateIssue(input: { repository: string; number: string; title?: string; body?: string; state?: string; assignee?: string; labels?: string | string[]; milestone?: number | string; branch?: string }, token: string | null): Promise<{ repository: string; issue: IssueDetail }>
+export declare function updateIssue(input: { repository: string; number: string; title?: string; body?: string; state?: string; assignee?: string; labels?: string | string[]; clearLabels?: boolean; milestone?: number | string; branch?: string }, token: string | null): Promise<{ repository: string; issue: IssueDetail }>
 export declare function listIssueComments(input: { repository: string; number: string; page?: number; perPage?: number; order?: string }, token?: string | null): Promise<{ repository: string; number: string; items: CommentItem[]; hasNext: boolean }>
 export declare function createIssueComment(input: { repository: string; number: string; body: string }, token: string | null): Promise<{ repository: string; number: string; comment: CommentItem }>
 export declare function updateIssueComment(input: { repository: string; commentId: number | string; body: string }, token: string | null): Promise<{ repository: string; comment: CommentItem }>
 export declare function deleteIssueComment(input: { repository: string; commentId: number | string }, token: string | null): Promise<{ repository: string; commentId: number; deleted: boolean }>
 export declare function listIssueLinkedPulls(input: { repository: string; number: string }, token?: string | null): Promise<{ repository: string; number: string; items: { number: number; title: string; state: string; url: string }[] }>
-export declare function setIssueLabels(input: { repository: string; number: string; labels: string[]; mode?: 'add' | 'replace' | 'remove' }, token: string | null): Promise<{ repository: string; number: string; labels: string[]; mode: string }>
+export declare function setIssueLabels(input: { repository: string; number: string; labels: string[]; mode: 'add' | 'replace' | 'remove'; clearAll?: boolean }, token: string | null, opts?: { signal?: AbortSignal }): Promise<{ repository: string; number: string; labels: string[]; removed?: string[]; failed?: { name: string; error: string }[]; mode: string }>
 
 export declare function listPulls(input: { repository: string; state?: string; page?: number; perPage?: number; head?: string; base?: string; author?: string; assignee?: string; tester?: string; labels?: string | string[]; sort?: string; direction?: string }, token?: string | null): Promise<{ repository: string; items: PrSummary[]; hasNext: boolean }>
 export declare function getPull(input: { repository: string; number: number | string }, token?: string | null): Promise<{ repository: string; pull: PrDetail }>
 export declare function createPull(input: { repository: string; title: string; head: string; base: string; body?: string; issue?: string; labels?: string | string[]; assignees?: string | string[]; testers?: string | string[]; milestoneNumber?: number | string; draft?: boolean; pruneSourceBranch?: boolean; closeRelatedIssue?: boolean; squash?: boolean }, token: string | null): Promise<{ repository: string; pull: PrDetail }>
-export declare function updatePull(input: { repository: string; number: number | string; title?: string; body?: string; state?: 'open' | 'closed'; draft?: boolean; labels?: string | string[]; milestoneNumber?: number | string; closeRelatedIssue?: boolean; squash?: boolean }, token: string | null): Promise<{ repository: string; pull: PrDetail }>
+export declare function updatePull(input: { repository: string; number: number | string; title?: string; body?: string; state?: 'open' | 'closed'; draft?: boolean; labels?: string | string[]; clearLabels?: boolean; milestoneNumber?: number | string; closeRelatedIssue?: boolean; squash?: boolean }, token: string | null): Promise<{ repository: string; pull: PrDetail }>
 export declare function mergePull(input: { repository: string; number: number | string; mergeMethod?: 'merge' | 'squash' | 'rebase'; pruneSourceBranch?: boolean; closeRelatedIssue?: boolean; title?: string; description?: string }, token: string | null): Promise<{ repository: string; number: number; merged: boolean; sha: string; message: string }>
 export declare function reviewPull(input: { repository: string; number: number | string; force?: boolean }, token: string | null): Promise<{ repository: string; number: number; reviewed: boolean }>
 export declare function testPull(input: { repository: string; number: number | string; force?: boolean }, token: string | null): Promise<{ repository: string; number: number; tested: boolean }>
 export declare function managePullReviewers(input: { repository: string; number: number | string; role?: 'assignees' | 'testers'; action?: 'add' | 'remove'; users: string | string[] }, token: string | null): Promise<{ repository: string; number: number; role: string; action: string; users: string[] }>
 export declare function listPullCommits(input: { repository: string; number: number | string }, token?: string | null): Promise<{ repository: string; number: number; items: CommitItem[] }>
 export declare function listPullFiles(input: { repository: string; number: number | string }, token?: string | null): Promise<{ repository: string; number: number; items: DiffFileItem[] }>
-export declare function listPullIssues(input: { repository: string; number: number | string }, token?: string | null): Promise<{ repository: string; number: number; items: { number: string; title: string; state: string; url: string }[] }>
+export declare function listPullIssues(input: { repository: string; number: number | string; page?: number; perPage?: number }, token?: string | null): Promise<{ repository: string; number: number; items: { number: string; title: string; state: string; url: string }[]; hasNext: boolean }>
 export declare function listPullComments(input: { repository: string; number: number | string; page?: number; perPage?: number; direction?: string; commentType?: string; resolved?: boolean }, token?: string | null): Promise<{ repository: string; number: number; items: PrCommentItem[]; hasNext: boolean }>
 export declare function createPullComment(input: { repository: string; number: number | string; body: string; commitId?: string; path?: string; position?: number | string }, token: string | null): Promise<{ repository: string; number: number; comment: PrCommentItem }>
 export declare function updatePullComment(input: { repository: string; commentId: number | string; body: string }, token: string | null): Promise<{ repository: string; comment: PrCommentItem }>
 export declare function deletePullComment(input: { repository: string; commentId: number | string }, token: string | null): Promise<{ repository: string; commentId: number; deleted: boolean }>
 export declare function resolvePullComment(input: { repository: string; commentId: number | string; resolved?: boolean }, token: string | null): Promise<{ repository: string; commentId: number; resolved: boolean }>
-export declare function setPullLabels(input: { repository: string; number: number | string; labels: string[]; mode?: 'add' | 'replace' | 'remove' }, token: string | null): Promise<{ repository: string; number: number; labels: string[]; mode: string }>
+export declare function setPullLabels(input: { repository: string; number: number | string; labels: string[]; mode: 'add' | 'replace' | 'remove'; clearAll?: boolean }, token: string | null, opts?: { signal?: AbortSignal }): Promise<{ repository: string; number: number; labels: string[]; removed?: string[]; failed?: { name: string; error: string }[]; mode: string }>
